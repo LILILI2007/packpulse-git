@@ -1,0 +1,146 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import packpulse as pp
+
+
+class PackTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "empty tree 文"
+        self.git("init", "-q", "--template=", self.repo)
+        self.pack = self.repo / ".git/objects/pack"
+        self.file = self.pack / "tmp_pack_abc"
+
+    def git(self, *args):
+        subprocess.run(["git", *args], check=True)
+
+    def cli(self, *args, status=0):
+        result = subprocess.run([sys.executable, pp.__file__, *args], cwd=self.repo,
+                                capture_output=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        return result.stdout
+
+    def test_unborn(self):
+        self.assertEqual(json.loads(self.cli("--json"))["bytes"], 0)
+
+    def test_filter(self):
+        self.file.write_bytes(b"a")
+        for name in ["x.pack.temp", "x.pack", "tmp_idx_x", "x.idx", "tmp_pack"]:
+            (self.pack / name).write_bytes(b"abc")
+        row = pp.measure([self.repo])["stores"][0]
+        self.assertEqual(row["bytes"], 4)
+        self.assertEqual([f["name"] for f in row["files"]], ["x.pack.temp", self.file.name])
+
+    def test_directory(self):
+        self.file.mkdir()
+        (self.file / "data").write_bytes(b"hello")
+        row = pp.measure([self.repo])["stores"][0]
+        self.assertEqual(row["skipped"], 1)
+        self.assertEqual(row["bytes"], 0)
+
+    def test_hardlinks(self):
+        self.file.write_bytes(b"one")
+        os.link(self.file, self.pack / "tmp_pack_two")
+        self.assertEqual(pp.measure([self.repo])["bytes"], 6)
+
+    def test_linked(self):
+        self.git("-C", self.repo, "-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                 "commit", "--no-gpg-sign", "--allow-empty", "-qm", "start")
+        other = self.root / "linked"
+        self.git("-C", self.repo, "worktree", "add", "-q", "--detach", other)
+        self.file.write_bytes(b"12345")
+        report = pp.measure([other, self.repo, other])
+        self.assertEqual(report["bytes"], 5)
+        self.assertEqual(len(report["stores"]), 1)
+
+    def test_bare(self):
+        other = self.root / "test.git"
+        self.git("init", "-q", "--bare", other)
+        (other / "objects/pack/tmp_pack_x").write_bytes(b"x")
+        self.file.write_bytes(b"abc")
+        self.assertEqual(pp.measure([other, self.repo])["bytes"], 4)
+
+    def test_hook_environment(self):
+        with patch.object(pp.os, 'environ', dict(os.environ, GIT_DIR=str(self.root / "missing"), GIT_OBJECT_DIRECTORY='.')):
+            self.assertEqual(pp.pack_directory(self.repo).resolve(), self.pack.resolve())
+
+    def test_limit(self):
+        self.file.write_bytes(b"1234")
+        self.assertIn(b"met", self.cli("--limit", "4"))
+        self.assertIn(b"exceeded", self.cli("--limit", "3", status=1))
+        self.assertEqual(self.file.read_bytes(), b"1234")
+
+    def test_invalid_args(self):
+        for arg in ("-1", "nan", "inf"):
+            self.cli("--interval", arg, status=2)
+        self.cli("--limit", "-2", status=2)
+
+    def test_nonrepo(self):
+        self.cli(self.root, status=2)
+
+    def test_identity(self):
+        with self.assertRaises(ValueError):
+            pp.sample(self.pack, (-1, -1))
+
+    def test_no_reads(self):
+        self.file.write_bytes(b"check")
+        with patch("builtins.open", side_effect=AssertionError):
+            r = pp.sample(self.pack, pp.directory_id(self.pack))
+        self.assertEqual(r[0][self.file.name][2], 5)
+
+    def test_delta(self):
+        self.file.write_bytes(b"xx")
+        with patch.object(pp.time, "sleep", side_effect=lambda _: self.file.write_bytes(b"almost")):
+            report = pp.measure([self.repo], 1, 4)
+        self.assertTrue(report["over_limit"])
+        self.assertEqual(report["net_bytes"], 4)
+        self.assertEqual(report["stores"][0]["files"][0]["state"], "grew")
+
+    def test_transitions(self):
+        initial = ({"x": (1, 3, 5, 99), "gone": (1, 4, 2, 100)}, 0, 1)
+        for data, state in [((1, 5, 5, 99), "replaced"), ((1, 3, 3, 99), "shrank"),
+                            ((1, 3, 5, 100), "mtime-changed"), ((1, 3, 5, 99), "unchanged")]:
+            now = ({"x": data, "other": (1, 4, 0, 100)}, 1, 0)
+            r = pp.summarize(initial, now, 50)
+            self.assertEqual(r["gone"], ["gone"])
+            self.assertEqual(r["initial_vanished_during_scan"], 1)
+            self.assertEqual([f["state"] for f in r["files"]], [state, "new"])
+            self.assertLess(r["files"][0]["age_seconds"], 0)
+
+    def test_empty_first(self):
+        r = pp.summarize(({}, 0, 0), ({"x": (1, 2, 3, 4)}, 0, 0), 10)
+        self.assertEqual(r["net_bytes"], 3)
+        self.assertEqual(r["files"][0]["state"], "new")
+
+    def test_real_index_pack(self):
+        source = self.root / "source"
+        self.git("init", "-q", "--template=", source)
+        (source / ".gitattributes").write_bytes(b"*.bin -text\n")
+        (source / "data.bin").write_bytes(os.urandom(512000))
+        self.git("-C", source, "add", "-f", "data.bin", ".gitattributes")
+        self.git("-C", source, "-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                 "commit", "--no-gpg-sign", "-qm", "sample")
+        data = subprocess.check_output(["git", "-C", source, "pack-objects", "--stdout", "--all"])
+        with subprocess.Popen(["git", "-C", self.repo, "index-pack", "--stdin"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(data[:256000])
+                proc.stdin.flush()
+                during = pp.measure([self.repo])
+                proc.communicate(data[256000:], timeout=20)
+                self.assertEqual(proc.returncode, 0)
+                self.assertGreater(during["bytes"], 0)
+                self.assertEqual(pp.measure([self.repo])["bytes"], 0)
+                self.assertEqual(len(list(self.pack.glob("*.pack"))), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
