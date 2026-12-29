@@ -10,15 +10,82 @@ import sys
 import time
 
 
-def pack_directory(repo):
+def git(repo, *args, data=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
-    p = subprocess.run(["git", "-C", repo, "rev-parse", "--path-format=absolute",
-                        "--git-path", "objects/pack"], env=env, capture_output=True)
+    p = subprocess.run(["git", "-C", repo, "-c", "core.fsmonitor=false", *args],
+                       input=data, env=env, capture_output=True)
     if p.returncode or p.stderr:
         raise ValueError(p.stderr.decode("utf8", "replace") or "Git failed")
-    raw = p.stdout.removesuffix(b"\n")
-    path = Path(raw.decode("utf8") if os.name == "nt" else os.fsdecode(raw))
+    return p.stdout
+
+
+def decode(raw):
+    return raw.decode("utf8") if os.name == "nt" else os.fsdecode(raw)
+
+
+def candidates(root, largest):
+    raw = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    names = [name for name in raw.split(b"\0") if name]
+    if not names:
+        return dict(bytes=0, files=0, lfs_bytes=0, lfs_files=0, skipped=0, largest=[])
+    fields = git(root, "check-attr", "-z", "--stdin", "filter", data=raw).split(b"\0")
+    if fields.pop() or len(fields) != 3 * len(names):
+        raise ValueError("Incomplete filter attributes")
+    rows = []
+    checked = set()
+    skipped = 0
+    for i, raw_name in enumerate(names):
+        key, attr, value = fields[3*i:3*i+3]
+        if key != raw_name or attr != b"filter":
+            raise ValueError("Inconsistent filter attributes")
+        name = decode(raw_name)
+        parts = name.removesuffix("/").split("/")
+        if any(p in ("", ".", "..") or p.lower() == ".git" or
+               (os.name == "nt" and (":" in p or "\\" in p)) for p in parts):
+            raise ValueError("Invalid Git path")
+        path = root
+        for part in parts[:-1]:
+            path = path / part
+            if path not in checked:
+                info = path.lstat()
+                if (indirect(info) or not stat.S_ISDIR(info.st_mode)
+                        or os.path.lexists(path / ".git")):
+                    break
+                checked.add(path)
+        else:
+            info = (path / parts[-1]).lstat()
+            if not indirect(info) and stat.S_ISREG(info.st_mode):
+                rows.append(dict(path=name, bytes=info.st_size, lfs=value == b"lfs"))
+                continue
+        skipped += 1
+    rows.sort(key=lambda row: (-row["bytes"], row["path"]))
+    return dict(bytes=sum(r["bytes"] for r in rows), files=len(rows), skipped=skipped,
+                lfs_bytes=sum(r["bytes"] for r in rows if r["lfs"]),
+                lfs_files=sum(r["lfs"] for r in rows), largest=rows[:largest])
+
+
+def preflight(repos, largest, limit):
+    if largest < 0 or (limit is not None and limit < 0):
+        raise ValueError("Use nonnegative sizes and counts")
+    seen = set()
+    rows = []
+    for repo in repos:
+        root = Path(decode(git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
+        info = root.lstat()
+        if not root.is_absolute() or indirect(info) or not info.st_ino:
+            raise ValueError("Expected an identifiable worktree")
+        identity = (info.st_dev, info.st_ino)
+        if identity not in seen:
+            seen.add(identity)
+            rows.append(dict(root=str(root), **candidates(root, largest)))
+    total = sum(r["bytes"] for r in rows)
+    return dict(worktrees=rows, bytes=total, limit=limit, over_limit=limit is not None and total > limit)
+
+
+def pack_directory(repo):
+    raw = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects/pack")
+    path = Path(decode(raw.removesuffix(b"\n")))
     if not path.is_absolute() or path.name != "pack" or path.parent.name != "objects":
         raise ValueError("Expected an absolute Git objects/pack path")
     return path
@@ -132,15 +199,34 @@ def main():
     parser.add_argument("repos", nargs="*", default=["."], help="repositories or worktree paths")
     parser.add_argument("--interval", type=float, default=0, help="seconds between two scans")
     parser.add_argument("--limit", type=int, metavar="BYTES", help="exit 1 above this combined total")
+    parser.add_argument("--untracked", action="store_true",
+                        help="instead measure non-ignored untracked regular files per worktree")
+    parser.add_argument("--largest", type=int, metavar="N", help="show N untracked paths per root (10)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        report = measure(args.repos, args.interval, args.limit)
+        if args.untracked:
+            if args.interval:
+                parser.error("--interval requires temporary pack mode")
+            report = preflight(args.repos, 10 if args.largest is None else args.largest, args.limit)
+        else:
+            if args.largest is not None:
+                parser.error("--largest requires --untracked")
+            report = measure(args.repos, args.interval, args.limit)
     except (ValueError, OSError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(report, indent=2))
+    elif args.untracked:
+        for row in report["worktrees"]:
+            print(ascii(row["root"]), row["files"], "files", row["bytes"], "bytes",
+                  "LFS bytes:", row["lfs_bytes"], "skipped:", row["skipped"])
+            for f in row["largest"]:
+                print(" ", f["bytes"], "LFS" if f["lfs"] else "-", ascii(f["path"]))
+        print("Total untracked bytes:", report["bytes"])
+        if args.limit is not None:
+            print("Limit:", args.limit, "exceeded" if report["over_limit"] else "met")
     else:
         for row in report["stores"]:
             print(ascii(row["pack_dir"]), row["bytes"], "bytes", "skipped", row["skipped"],

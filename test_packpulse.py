@@ -144,3 +144,53 @@ class PackTest(unittest.TestCase):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+    def test_untracked_ignored_and_staged(self):
+        (self.repo / ".gitignore").write_bytes(b"*.cache\n")
+        (self.repo / ".gitattributes").write_bytes(b"*.db* filter=lfs\n")
+        self.git("-C", self.repo, "add", ".gitignore", ".gitattributes")
+        (self.repo / "x.cache").write_bytes(b"123")
+        (self.repo / "space 文.db.bak").write_bytes(b"1234")
+        (self.repo / "source").write_bytes(b"12")
+        r = json.loads(self.cli("--json", "--untracked", "--largest", "1", "--limit", "5", status=1))
+        row, = r["worktrees"]
+        self.assertEqual((row["bytes"], row["files"], row["lfs_bytes"]), (6, 2, 4))
+        self.assertEqual(row["largest"], [dict(path="space 文.db.bak", bytes=4, lfs=True)])
+
+    def test_untracked_roots(self):
+        self.git("-C", self.repo, "-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                 "commit", "--no-gpg-sign", "--allow-empty", "-qm", "start")
+        other = self.root / "linked"
+        self.git("-C", self.repo, "worktree", "add", "-q", "--detach", other)
+        (self.repo / "src").mkdir()
+        (self.repo / "untracked.dat").write_bytes(b"123")
+        (other / "untracked.dat").write_bytes(b"123")
+        r = pp.preflight([self.repo, self.repo / "src", other], 0, 6)
+        self.assertEqual(r["bytes"], 6)
+        self.assertFalse(r["over_limit"])
+        self.assertEqual(len(r["worktrees"]), 2)
+        self.assertEqual(r["worktrees"][0]["largest"], [])
+
+    def test_empty_preflight(self):
+        self.assertIn(b"Total untracked bytes: 0", self.cli("--untracked"))
+
+    def test_preflight_options(self):
+        self.cli("--untracked", "--interval", "2", status=2)
+        self.cli("--largest", "1", status=2)
+        self.cli("--untracked", "--largest", "-1", status=2)
+
+    def test_preflight_bare(self):
+        bare = self.root / "bare"
+        self.git("init", "-q", "--bare", bare)
+        self.cli("--untracked", bare, status=2)
+
+    def test_preflight_nested(self):
+        child = self.repo / "inner"
+        self.git("init", "-q", child)
+        (child / "file").write_bytes(b"123")
+        self.assertEqual(pp.preflight([self.repo], 10, None)["bytes"], 0)
+
+    def test_bad_attributes(self):
+        for value in (b"", b"a\0filter\0lfs\0"):
+            with patch.object(pp, "git", side_effect=[b"b\0", value]), self.assertRaises(ValueError):
+                pp.candidates(self.repo, 10)

@@ -54,7 +54,38 @@ the temporary name may disappear while disk usage stays high.
   counters and `initial_bytes`, plus per-store and combined `net_bytes`.
   Keep reports private if paths are sensitive.
 
-## Scope and limits
+## Check untracked inputs before a snapshot
+
+```sh
+python packpulse.py --untracked ../project ../linked-tree --largest 5
+python packpulse.py --untracked ../project --json --limit 1073741824
+```
+
+This separate mode measures regular untracked files that Git lists with
+`ls-files --others --exclude-standard`. Use it before a broad staging or
+snapshot operation to spot unexpected large assets. It asks
+`git check-attr` which paths match `filter=lfs`, without running clean
+filters or requiring Git LFS. A match does not guarantee actual filtering.
+
+Every supplied path selects its entire worktree. Repeating a worktree
+counts it once. Separate linked worktrees count separately because their
+untracked files can differ. Bare repositories and positive intervals are
+unsupported. Exit 1 means the combined untracked logical bytes exceeded
+`--limit`. Use `--largest 0` to omit individual filenames. The default is
+10 per worktree. Reports still contain root paths.
+
+JSON returns `worktrees`, `bytes`, `limit` and `over_limit`. Each worktree
+reports root, files, bytes, lfs_files, lfs_bytes, skipped and largest.
+LFS matches are included in the main total. The script checks metadata
+and Git rules without staging files. It skips links, reparse points,
+nonregular entries and nested checkouts in Git's listing. Tracked changes,
+ignored paths and files absent from that listing are excluded. Results
+are independent of application-specific snapshot rules. Filtered sizes,
+compression and object reuse can all change actual writes. Use stable
+worktrees with enough memory for paths and attributes.
+
+
+## Temporary pack scope and limits
 
 Only immediate regular files named `tmp_pack_*` or `*.pack.temp` under
 Git's resolved objects/pack directory are counted. This is a naming
