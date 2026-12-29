@@ -194,3 +194,49 @@ class PackTest(unittest.TestCase):
         for value in (b"", b"a\0filter\0lfs\0"):
             with patch.object(pp, "git", side_effect=[b"b\0", value]), self.assertRaises(ValueError):
                 pp.candidates(self.repo, 10)
+
+    def test_lfs_default_missing(self):
+        self.cli("--lfs-tmp", status=2)
+        self.assertFalse((self.repo / ".git/lfs/tmp").exists())
+
+    def test_lfs_relative(self):
+        self.git("-C", self.repo, "config", "lfs.storage", "custom store")
+        tmp = self.repo / ".git/custom store/tmp"
+        tmp.mkdir(parents=True)
+        for name in ("one", "two", "three"):
+            (tmp / name).write_bytes(b"xyz")
+        (tmp / "dir").mkdir()
+        r = json.loads(self.cli("--lfs-tmp", "--json", "--limit", "8", status=1))
+        row, = r["stores"]
+        self.assertEqual(row["bytes"], 9)
+        self.assertEqual(row["skipped"], 1)
+        self.assertEqual(row["repeated_sizes"], [{"bytes": 3, "count": 3}])
+        self.assertIn(b"Repeated size:", self.cli("--lfs-tmp"))
+
+    def test_lfs_shared(self):
+        shared = self.root / "shared"
+        other = self.root / "other"
+        self.git("init", "-q", other)
+        for repo in (self.repo, other):
+            self.git("-C", repo, "config", "lfs.storage", str(shared))
+        (shared / "tmp").mkdir(parents=True)
+        (shared / "tmp/a").write_bytes(b"content")
+        r = pp.measure([self.repo, other], lfs_tmp=True)
+        self.assertEqual(len(r["stores"]), 1)
+        self.assertEqual(r["bytes"], 7)
+
+    def test_lfs_interval(self):
+        tmp = self.repo / ".git/lfs/tmp"
+        tmp.mkdir(parents=True)
+        with patch.object(pp.time, "sleep", side_effect=lambda _: (tmp / "a").write_bytes(b"xyz")):
+            r = pp.measure([self.repo], 1, lfs_tmp=True)
+        self.assertEqual(r["net_bytes"], 3)
+        self.assertEqual(r["stores"][0]["files"][0]["state"], "new")
+
+    def test_lfs_exclusive(self):
+        self.cli("--untracked", "--lfs-tmp", status=2)
+
+    def test_lfs_invalid(self):
+        self.git("-C", self.repo, "config", "lfs.storage", "~/custom")
+        with self.assertRaises(ValueError):
+            pp.lfs_directory(self.repo)

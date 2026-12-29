@@ -85,6 +85,32 @@ compression and object reuse can all change actual writes. Use stable
 worktrees with enough memory for paths and attributes.
 
 
+## Monitor Git LFS temporary files
+
+```sh
+python packpulse.py --lfs-tmp ../project --interval 10
+python packpulse.py --lfs-tmp ../project ../linked-tree --json --limit 1073741824
+```
+
+This mode counts all direct regular files in each **existing** LFS tmp
+directory. Use it to investigate accumulating temporary copies without
+reading file contents. It supports the same two-sample states and combined
+byte threshold as pack mode. A shared storage directory counts once.
+In JSON each store has `lfs_tmp_dir` instead of `pack_dir` and a
+`repeated_sizes` list. For example, three 256000-byte files produce
+`[{"bytes":256000,"count":3}]`. Equal sizes do not imply identical content.
+
+Discovery uses Git's common directory and the effective `lfs.storage`
+Git config value (default `lfs`). Relative storage paths resolve under
+the common directory. Use ordinary relative or absolute paths without
+tilde expansion, newlines or indirect components. The storage and tmp
+directories must be plain directories. Missing directories yield exit 2
+without creating them. This mode does not invoke Git LFS. It does not
+inspect LFS objects, incomplete downloads elsewhere, or subdirectories.
+Reports include temporary names and absolute directory paths. No files
+are removed. Do not infer that a file is unused from an unchanged sample.
+
+
 ## Temporary pack scope and limits
 
 Only immediate regular files named `tmp_pack_*` or `*.pack.temp` under

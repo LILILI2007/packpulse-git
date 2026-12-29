@@ -104,24 +104,36 @@ def directory_id(path):
     return info.st_dev, info.st_ino
 
 
-def stores(repos):
+def lfs_directory(repo):
+    common = Path(decode(git(repo, "rev-parse", "--path-format=absolute",
+                             "--git-common-dir").removesuffix(b"\n")))
+    raw = git(repo, "config", "--default", "lfs", "--get", "lfs.storage")
+    value = decode(raw.removesuffix(b"\n"))
+    storage = Path(value)
+    if (not common.is_absolute() or not value or value.startswith("~") or "\n" in value
+            or "\r" in value or (storage.anchor and not storage.is_absolute())):
+        raise ValueError("Unsupported lfs.storage setting")
+    return Path(os.path.normpath(common / storage / "tmp"))
+
+
+def stores(repos, lfs_tmp=False):
     grouped = {}
     for repo in repos:
-        path = pack_directory(repo)
+        path = lfs_directory(repo) if lfs_tmp else pack_directory(repo)
         row = grouped.setdefault(directory_id(path), (path, []))
         row[1].append(str(repo))
     return grouped
 
 
-def sample(path, identity):
+def sample(path, identity, lfs_tmp=False):
     if directory_id(path) != identity:
-        raise ValueError("Pack directory changed")
+        raise ValueError("Storage directory changed")
     files = {}
     skipped = 0
     vanished = 0
     with os.scandir(path) as entries:
         for entry in entries:
-            if not (entry.name.startswith("tmp_pack_") or entry.name.endswith(".pack.temp")):
+            if not lfs_tmp and not (entry.name.startswith("tmp_pack_") or entry.name.endswith(".pack.temp")):
                 continue
             try:
                 info = os.lstat(entry.path)
@@ -135,7 +147,7 @@ def sample(path, identity):
                 raise ValueError("File identity unavailable")
             files[entry.name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     if directory_id(path) != identity:
-        raise ValueError("Pack directory changed during scan")
+        raise ValueError("Storage directory changed during scan")
     return files, skipped, vanished
 
 
@@ -173,19 +185,28 @@ def summarize(before, after, now):
     return result
 
 
-def measure(repos, interval=0, limit=None):
+def measure(repos, interval=0, limit=None, lfs_tmp=False):
     if not math.isfinite(interval) or interval < 0 or (limit is not None and limit < 0):
         raise ValueError("Use a finite nonnegative interval and nonnegative limit")
-    groups = stores(repos)
+    groups = stores(repos, lfs_tmp)
     prior = {}
     if interval:
-        prior = {key: sample(path, key) for key, (path, _) in groups.items()}
+        prior = {key: sample(path, key, lfs_tmp) for key, (path, _) in groups.items()}
         time.sleep(interval)
     rows = []
     for key, (path, inputs) in groups.items():
-        current = sample(path, key)
+        current = sample(path, key, lfs_tmp)
         row = summarize(prior.get(key), current, time.time_ns())
-        rows.append(dict(pack_dir=str(path), inputs=inputs, **row))
+        if lfs_tmp:
+            counts = {}
+            for item in row["files"]:
+                size = item["bytes"]
+                counts[size] = counts.get(size, 0) + 1
+            repeated = [dict(bytes=size, count=n) for size, n in counts.items() if n > 1]
+            row.update(lfs_tmp_dir=str(path), repeated_sizes=repeated)
+        else:
+            row["pack_dir"] = str(path)
+        rows.append(dict(inputs=inputs, **row))
     total = sum(row["bytes"] for row in rows)
     report = dict(stores=rows, bytes=total, limit=limit, over_limit=limit is not None and total > limit,
                   interval=interval)
@@ -199,7 +220,10 @@ def main():
     parser.add_argument("repos", nargs="*", default=["."], help="repositories or worktree paths")
     parser.add_argument("--interval", type=float, default=0, help="seconds between two scans")
     parser.add_argument("--limit", type=int, metavar="BYTES", help="exit 1 above this combined total")
-    parser.add_argument("--untracked", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lfs-tmp", action="store_true",
+                      help="measure all direct regular files in existing Git LFS tmp directories")
+    mode.add_argument("--untracked", action="store_true",
                         help="instead measure non-ignored untracked regular files per worktree")
     parser.add_argument("--largest", type=int, metavar="N", help="show N untracked paths per root (10)")
     parser.add_argument("--json", action="store_true")
@@ -207,12 +231,12 @@ def main():
     try:
         if args.untracked:
             if args.interval:
-                parser.error("--interval requires temporary pack mode")
+                parser.error("--interval requires pack or LFS temporary mode")
             report = preflight(args.repos, 10 if args.largest is None else args.largest, args.limit)
         else:
             if args.largest is not None:
                 parser.error("--largest requires --untracked")
-            report = measure(args.repos, args.interval, args.limit)
+            report = measure(args.repos, args.interval, args.limit, args.lfs_tmp)
     except (ValueError, OSError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
@@ -229,13 +253,15 @@ def main():
             print("Limit:", args.limit, "exceeded" if report["over_limit"] else "met")
     else:
         for row in report["stores"]:
-            print(ascii(row["pack_dir"]), row["bytes"], "bytes", "skipped", row["skipped"],
+            print(ascii(row["lfs_tmp_dir" if args.lfs_tmp else "pack_dir"]), row["bytes"], "bytes", "skipped", row["skipped"],
                   "vanished during scan", row["vanished_during_scan"])
+            for group in row.get("repeated_sizes", []):
+                print("  Repeated size:", group["bytes"], "bytes x", group["count"])
             for f in row["files"]:
                 print(" ", f["bytes"], f["state"], f["age_seconds"], "s old", ascii(f["name"]))
             if args.interval:
                 print("  Net bytes:", row["net_bytes"], "Gone:", ascii(row["gone"]))
-        print("Total temporary pack bytes:", report["bytes"])
+        print("Total LFS tmp bytes:" if args.lfs_tmp else "Total temporary pack bytes:", report["bytes"])
         if args.limit is not None:
             print("Limit:", args.limit, "exceeded" if report["over_limit"] else "met")
         print("Age and size cannot establish that a file is safe to remove.")
